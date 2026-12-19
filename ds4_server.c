@@ -6746,9 +6746,18 @@ static bool qwen_param_value_is_json(const char *s) {
     const char *p = s;
     json_ws(&p);
     if (!*p || *p == '"') return false;
+    const char *start = p;
     char *raw = NULL;
-    if (!json_raw_value(&p, &raw)) return false;
+    bool parsed = json_raw_value(&p, &raw);
     free(raw);
+    if (!parsed) {
+        /* The request reader rejects an escaped NUL; typed tool values keep it. */
+        p = start;
+        ds4_value value = {0};
+        parsed = native_value_parse(&p, &value, 0);
+        native_value_free(&value);
+    }
+    if (!parsed) return false;
     json_ws(&p);
     return *p == '\0';
 }
@@ -22248,6 +22257,15 @@ static void test_native_value_keeps_escaped_nul(void) {
     native_value_free(&value);
 }
 
+/* A Qwen parameter holding JSON with an escaped NUL is still JSON, so hosts
+ * receive it as a typed object rather than as its source text. */
+static void test_qwen_param_json_keeps_escaped_nul(void) {
+    TEST_ASSERT(qwen_param_value_is_json("{\"label\":\"a\\u0000b\",\"n\":[1]}"));
+    TEST_ASSERT(qwen_param_value_is_json("NaN"));
+    TEST_ASSERT(!qwen_param_value_is_json("{\"label\":\"a\\u0000b\""));
+    TEST_ASSERT(!qwen_param_value_is_json("plain words"));
+}
+
 static void test_json_int_handles_non_finite_values(void) {
     const char *p = "NaN";
     int value = -1;
@@ -24188,6 +24206,7 @@ static void test_deepseek41_live_result_order(void) {
 
 static void ds4_server_unit_tests_run(void) {
     test_native_value_keeps_escaped_nul();
+    test_qwen_param_json_keeps_escaped_nul();
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
     test_deepseek41_anthropic_results();
