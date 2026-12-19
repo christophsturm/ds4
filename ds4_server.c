@@ -2521,6 +2521,22 @@ static int json_args_find_unused(json_args *args, const char *key) {
     return -1;
 }
 
+/* Parameter tags are C strings. Keep NUL escaped in their text, while the
+ * native event still decodes the original JSON into exact byte spans. */
+static bool json_argument_text(const char **p, char **out) {
+    size_t length;
+    if (!json_string_bytes(p, out, &length)) return false;
+    if (!memchr(*out, 0, length)) return true;
+    buf text = {0};
+    for (size_t i = 0; i < length; i++) {
+        if ((*out)[i]) buf_putc(&text, (*out)[i]);
+        else buf_puts(&text, "\\u0000");
+    }
+    free(*out);
+    *out = buf_take(&text);
+    return true;
+}
+
 static bool json_args_parse(const char *json, json_args *args) {
     const char *p = json ? json : "";
     json_ws(&p);
@@ -2531,17 +2547,18 @@ static bool json_args_parse(const char *json, json_args *args) {
         bool is_string = false;
         char *key = NULL;
         char *value = NULL;
-        if (!json_string(&p, &key)) goto bad;
+        if (!json_argument_text(&p, &key)) goto bad;
         json_ws(&p);
         if (*p != ':') goto bad;
         p++;
         json_ws(&p);
         if (*p == '"') {
             is_string = true;
-            if (!json_string(&p, &value)) goto bad;
+            if (!json_argument_text(&p, &value)) goto bad;
         } else {
-            char *raw = NULL;
-            if (!json_raw_value(&p, &raw)) goto bad;
+            const char *start = p;
+            if (!json_skip_value_depth(&p, 0, json_argument_text)) goto bad;
+            char *raw = xstrndup(start, (size_t)(p - start));
             value = json_minify_raw_value(raw);
             free(raw);
         }
@@ -3498,8 +3515,9 @@ static void qwen4_json(buf *out, const char *raw) {
     while (*s) {
         if (*s == '"') {
             char *value = NULL;
-            if (!json_string(&s, &value)) return;
-            json_escape(out, value);
+            size_t length;
+            if (!json_string_bytes(&s, &value, &length)) return;
+            json_escape_n(out, value, length);
             free(value);
         } else {
             char c = *s++;
@@ -6048,34 +6066,6 @@ static bool send_all(int fd, const void *p, size_t n) {
     return true;
 }
 
-static void json_escape(buf *b, const char *s) {
-    buf_putc(b, '"');
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            buf_putc(b, '\\');
-            buf_putc(b, (char)c);
-        } else if (c == '\n') {
-            buf_puts(b, "\\n");
-        } else if (c == '\r') {
-            buf_puts(b, "\\r");
-        } else if (c == '\t') {
-            buf_puts(b, "\\t");
-        } else if (c < 0x20) {
-            buf_printf(b, "\\u%04x", (unsigned)c);
-        } else {
-            buf_putc(b, (char)c);
-        }
-    }
-    buf_putc(b, '"');
-}
-
-static void json_escape_n(buf *b, const char *s, size_t n) {
-    char *tmp = xstrndup(s ? s : "", n);
-    json_escape(b, tmp);
-    free(tmp);
-}
-
 static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
@@ -6094,6 +6084,16 @@ static void json_escape_fragment_n(buf *b, const char *s, size_t n) {
             buf_putc(b, (char)c);
         }
     }
+}
+
+static void json_escape_n(buf *b, const char *s, size_t n) {
+    buf_putc(b, '"');
+    if (s) json_escape_fragment_n(b, s, n);
+    buf_putc(b, '"');
+}
+
+static void json_escape(buf *b, const char *s) {
+    json_escape_n(b, s, strlen(s));
 }
 
 #define DS4_DSML "｜DSML｜"
@@ -18549,18 +18549,29 @@ static void test_native_typed_tool_values_round_trip(void) {
         {.kind = DS4_VALUE_NUMBER, .number = -2.75},
         {.kind = DS4_VALUE_OBJECT},
         {.kind = DS4_VALUE_ARRAY},
+        {.kind = DS4_VALUE_STRING, .text = "x\0y", .text_length = 3},
     };
     const char text[] = "quote=\"猫\"\\path\n";
     const ds4_value fields[] = {
         {.kind = DS4_VALUE_STRING, .key = "text", .key_length = 4,
          .text = text, .text_length = sizeof(text) - 1},
+        {.kind = DS4_VALUE_STRING, .key = "k\0ey", .key_length = 4,
+         .text = "a\0b", .text_length = 3},
         {.kind = DS4_VALUE_ARRAY, .key = "items", .key_length = 5,
-         .children = items, .count = 5},
+         .children = items, .count = 6},
     };
-    const ds4_value object = {.kind = DS4_VALUE_OBJECT, .children = fields, .count = 2};
+    const ds4_value object = {.kind = DS4_VALUE_OBJECT, .children = fields, .count = 3};
     ds4_chat *chat = ds4_chat_create();
     int message = ds4_chat_add_message(chat, "assistant", "", NULL, NULL);
     bool accepted = ds4_chat_add_tool_call(chat, message, "typed-call-29", "inspect_values", &object);
+    buf mistral = {0};
+    append_mistral_calls(&mistral, &chat->messages.v[message].calls);
+    TEST_ASSERT(mistral.ptr && strstr(mistral.ptr, "\"k\\u0000ey\": \"a\\u0000b\""));
+    buf_free(&mistral);
+    char *qwen = render_qwen4_protocol(NULL, NULL, &chat->messages, 0, NULL, DS4_THINK_NONE, false);
+    TEST_ASSERT(qwen && strstr(qwen, "<parameter=k\\u0000ey>\na\\u0000b\n</parameter>"));
+    TEST_ASSERT(qwen && strstr(qwen, "\"x\\u0000y\""));
+    free(qwen);
     request r;
     request_init(&r, REQ_CHAT, 137);
     r.think_mode = DS4_THINK_NONE;
@@ -18575,7 +18586,7 @@ static void test_native_typed_tool_values_round_trip(void) {
     TEST_ASSERT(accepted && finished);
     TEST_ASSERT(capture.typed_argument_objects == 1);
     TEST_ASSERT(capture.arguments[0].ptr && !strcmp(capture.arguments[0].ptr,
-        "{\"text\":\"quote=\\\"猫\\\"\\\\path\\n\",\"items\":[null,false,-2.75,{},[]]}"));
+        "{\"text\":\"quote=\\\"猫\\\"\\\\path\\n\",\"k\\u0000ey\":\"a\\u0000b\",\"items\":[null,false,-2.75,{},[],\"x\\u0000y\"]}"));
     TEST_ASSERT(capture.ids[0].ptr && !strcmp(capture.ids[0].ptr, "typed-call-29"));
     TEST_ASSERT(capture.names[0].ptr && !strcmp(capture.names[0].ptr, "inspect_values"));
     TEST_ASSERT(capture.done == 1);

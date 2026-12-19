@@ -79,7 +79,7 @@ static bool json_string_escape(const char **p, json_bytes *b) {
     char c = (*p)[1];
     if (c == 'u') {
         uint32_t cp = 0, lo = 0;
-        /* Neither tool APIs nor request strings can represent embedded NUL. */
+        /* C strings reject embedded NUL. Typed tool spans have a separate reader. */
         if (!json_u16(p, &cp) || !cp) return false;
         if (cp >= 0xd800 && cp <= 0xdbff) {
             const char *low = *p;
@@ -152,9 +152,11 @@ static bool json_number(const char **p, double *out) {
  * the whole C stack before the request is rejected. */
 #define JSON_MAX_NESTING 256
 
-static bool json_skip_value_depth(const char **p, int depth);
+typedef bool (*json_read_string)(const char **p, char **out);
 
-static bool json_skip_array_depth(const char **p, int depth) {
+static bool json_skip_value_depth(const char **p, int depth, json_read_string read_string);
+
+static bool json_skip_array_depth(const char **p, int depth, json_read_string read_string) {
     if (depth >= JSON_MAX_NESTING) return false;
     json_ws(p);
     if (**p != '[') return false;
@@ -165,7 +167,7 @@ static bool json_skip_array_depth(const char **p, int depth) {
         return true;
     }
     for (;;) {
-        if (!json_skip_value_depth(p, depth + 1)) return false;
+        if (!json_skip_value_depth(p, depth + 1, read_string)) return false;
         json_ws(p);
         if (**p == ']') {
             (*p)++;
@@ -176,7 +178,7 @@ static bool json_skip_array_depth(const char **p, int depth) {
     }
 }
 
-static bool json_skip_object_depth(const char **p, int depth) {
+static bool json_skip_object_depth(const char **p, int depth, json_read_string read_string) {
     if (depth >= JSON_MAX_NESTING) return false;
     json_ws(p);
     if (**p != '{') return false;
@@ -188,12 +190,12 @@ static bool json_skip_object_depth(const char **p, int depth) {
     }
     for (;;) {
         char *key = NULL;
-        if (!json_string(p, &key)) return false;
+        if (!read_string(p, &key)) return false;
         free(key);
         json_ws(p);
         if (**p != ':') return false;
         (*p)++;
-        if (!json_skip_value_depth(p, depth + 1)) return false;
+        if (!json_skip_value_depth(p, depth + 1, read_string)) return false;
         json_ws(p);
         if (**p == '}') {
             (*p)++;
@@ -204,23 +206,23 @@ static bool json_skip_object_depth(const char **p, int depth) {
     }
 }
 
-static bool json_skip_value_depth(const char **p, int depth) {
+static bool json_skip_value_depth(const char **p, int depth, json_read_string read_string) {
     json_ws(p);
     if (**p == '"') {
         char *s = NULL;
-        bool ok = json_string(p, &s);
+        bool ok = read_string(p, &s);
         free(s);
         return ok;
     }
-    if (**p == '{') return json_skip_object_depth(p, depth);
-    if (**p == '[') return json_skip_array_depth(p, depth);
+    if (**p == '{') return json_skip_object_depth(p, depth, read_string);
+    if (**p == '[') return json_skip_array_depth(p, depth, read_string);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
     double v = 0.0;
     return json_number(p, &v);
 }
 
 static bool json_skip_value(const char **p) {
-    return json_skip_value_depth(p, 0);
+    return json_skip_value_depth(p, 0, json_string);
 }
 
 static bool json_raw_value(const char **p, char **out) {
