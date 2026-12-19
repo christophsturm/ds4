@@ -3960,8 +3960,11 @@ bool ds4_chat_add_image(ds4_chat *chat, int message, const char *media_type,
 char *ds4_chat_render(const ds4_chat *chat, ds4_engine *engine,
                       ds4_think_mode thinking, bool tools_enabled) {
     if (!chat) return NULL;
+    const char *schemas = tools_enabled ? chat->schemas.ptr : NULL;
+    if (ds4_engine_is_qwen4_35b(engine))
+        return render_qwen4_protocol(engine, NULL, &chat->messages, 0, schemas, thinking, false);
     return render_chat_prompt_text_for_syntax(server_model_syntax_for_engine(engine),
-        &chat->messages, tools_enabled ? chat->schemas.ptr : NULL, &chat->orders, thinking);
+        &chat->messages, schemas, &chat->orders, thinking);
 }
 
 /* Per-request image cap; session and TP image state is sized dynamically. */

@@ -2,7 +2,17 @@
 #define DS4_SERVER_TEST_NO_MAIN
 #include <inttypes.h>
 #include "golden_distribution.h"
+#include "../ds4.h"
+
+/* Stand in only for model identity. Image prompts defer tokenization, so
+ * both real protocol renderers can run without a vocabulary or weights. */
+static uint64_t qwen35_identity;
+#define TEST_QWEN35 ((ds4_engine *)&qwen35_identity)
+#define ds4_engine_is_qwen4_35b(e) ((e) == TEST_QWEN35 || ds4_engine_is_qwen4_35b(e))
+#define ds4_engine_is_qwen4(e) ((e) == TEST_QWEN35 || ds4_engine_is_qwen4(e))
 #include "../ds4_server.c"
+#undef ds4_engine_is_qwen4
+#undef ds4_engine_is_qwen4_35b
 #ifndef DS4_NO_GPU
 #include "../ds4_gpu.h"
 #include "../ds4_image.h"
@@ -7456,6 +7466,21 @@ static void test_engine_planned_memory(void) {
 #endif
 
 static void test_server_unit_group(void) {
+    ds4_chat *chat = ds4_chat_create();
+    ds4_chat_add_message(chat, "system", "Compare the diagrams.", NULL, NULL);
+    int user = ds4_chat_add_message(chat, "user", "What changed?", NULL, NULL);
+    const uint8_t bytes[] = {1, 2, 3};
+    TEST_ASSERT(ds4_chat_add_image(chat, user, "image/png", bytes, sizeof(bytes)));
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r.think_mode = DS4_THINK_HIGH;
+    render_request_chat(TEST_QWEN35, &r, &chat->messages, NULL);
+    char *prompt = ds4_chat_render(chat, TEST_QWEN35, r.think_mode, false);
+    TEST_ASSERT(prompt && r.prompt_text && !strcmp(prompt, r.prompt_text));
+    free(prompt);
+    request_free(&r);
+    ds4_chat_free(chat);
     ds4_server_unit_tests_run();
 }
 
