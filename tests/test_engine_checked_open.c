@@ -350,7 +350,29 @@ static void test_ngram_short_read(void) {
     CHECK(!engine, "clear failed engine after short n-gram read");
 }
 
+/* Preloading changes the host working set, not the mapped checkpoint. */
+static void test_ngram_memory_plan(void) {
+    ds4_engine *engine = calloc(1, sizeof(*engine));
+    ds4_tensor table = {.bytes = 512};
+    FILE *f = tmpfile();
+    CHECK(f && !ftruncate(fileno(f), table.bytes), "create n-gram table");
+    if (!f) return;
+    engine->model.ngram_fd = fileno(f);
+    engine->model.ngram_tensor = &table;
+    engine->model.size = 8192;
+    engine->backend = DS4_BACKEND_CPU;
+    const uint64_t disk = ds4_engine_planned_memory_bytes(engine, 2048);
+    CHECK(model_preload_ngrams(&engine->model), "preload n-gram table");
+    CHECK(ds4_engine_planned_memory_bytes(engine, 2048) == disk + 512,
+          "resident plan includes exactly one host copy of the n-grams");
+    CHECK(ds4_engine_model_bytes(engine) == 8192, "mapped bytes exclude heap storage");
+    free(engine->model.ngram_memory);
+    fclose(f);
+    free(engine);
+}
+
 int main(void) {
+    test_ngram_memory_plan();
     test_ngram_short_read();
     test_checked_split_failures();
     test_mistral5_validation_does_not_terminate_host();

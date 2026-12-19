@@ -46362,6 +46362,11 @@ static uint64_t ds4_engine_streaming_transient_guard_bytes(
     return total;
 }
 
+/* Preloaded BF16 rows live outside both the main mapping and GPU buffers. */
+static uint64_t model_resident_ngram_bytes(const ds4_model *m) {
+    return m->ngram_memory ? m->ngram_tensor->bytes : 0;
+}
+
 /* What the engine plans to hold for one context size.  The startup memory line
  * prints these parts and ds4_engine_planned_memory_bytes returns their total. */
 typedef struct {
@@ -46433,6 +46438,7 @@ static ds4_engine_memory_plan ds4_engine_memory_plan_for(
         }
     }
 #endif
+    resident_model_bytes = ds4_add_sat_u64(resident_model_bytes, model_resident_ngram_bytes(&e->model));
     uint64_t total = kv_bytes;
     total = ds4_add_sat_u64(total, mem.scratch_bytes);
     total = ds4_add_sat_u64(total, resident_model_bytes);
@@ -79271,6 +79277,7 @@ static bool qwen4_streaming_memory_admit(ds4_engine *e, uint64_t graph_bytes, bo
         !ds4_streaming_routed_expert_bytes(&e->weights, &expert_bytes) ||
         !ds4_streaming_cacheable_expert_count(&e->weights, &max_experts, NULL) ||
         !qwen4_streaming_staging_bytes(&e->weights, e->glm_mtp, &staging)) return false;
+    statics = ds4_add_sat_u64(statics, model_resident_ngram_bytes(&e->model));
     const uint64_t fixed = ds4_add_sat_u64(ds4_add_sat_u64(statics, e->vision_model.size),
         ds4_add_sat_u64(graph_bytes, ds4_add_sat_u64(staging, 2u * gib)));
     if (fixed >= budget || budget - fixed < expert_bytes) {
