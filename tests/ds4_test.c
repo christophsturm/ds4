@@ -2,10 +2,21 @@
 #define DS4_SERVER_TEST_NO_MAIN
 #include <inttypes.h>
 #include "golden_distribution.h"
+#include "../ds4.h"
+
+/* Stand in only for model identity. Image prompts defer tokenization, so
+ * both real protocol renderers can run without a vocabulary or weights. */
+static uint64_t qwen35_identity;
+#define TEST_QWEN35 ((ds4_engine *)&qwen35_identity)
+#define ds4_engine_is_qwen4_35b(e) ((e) == TEST_QWEN35 || ds4_engine_is_qwen4_35b(e))
+#define ds4_engine_is_qwen4(e) ((e) == TEST_QWEN35 || ds4_engine_is_qwen4(e))
 #include "../ds4_server.c"
+#undef ds4_engine_is_qwen4
+#undef ds4_engine_is_qwen4_35b
 #ifndef DS4_NO_GPU
 #include "../ds4_gpu.h"
 #include "../ds4_image.h"
+#include "../ds4_prompt_prefix.h"
 #include <math.h>
 
 bool ds4_test_dspark_cache_window_crop(void);
@@ -148,6 +159,34 @@ static void test_close_engine(bool quality) {
     ds4_engine **slot = quality ? &test_engine_quality : &test_engine_fast;
     ds4_engine_close(*slot);
     *slot = NULL;
+}
+
+/* Qwen3.8: an imported prefix closes each turn exactly once.  The chat
+ * renderer already ends a Qwen turn with <|im_end|>, which is also the EOS. */
+static void test_prompt_prefix_qwen_turn_close(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine) return;
+    if (!ds4_engine_is_qwen4(engine)) {
+        puts("prompt-prefix-qwen: Qwen model required, skipped");
+        return;
+    }
+    char user[] = "What is 2+3?";
+    char assistant[] = "2 + 3 equals 5.";
+    ds4_prompt_prefix_turn turns[] = {
+        {DS4_PROMPT_PREFIX_USER, user},
+        {DS4_PROMPT_PREFIX_ASSISTANT, assistant},
+    };
+    ds4_prompt_prefix prefix = {turns, 2};
+    ds4_tokens tokens = {0};
+    ds4_prompt_prefix_append(engine, &tokens, &prefix);
+    const int eos = ds4_token_eos(engine);
+    int closes = 0;
+    for (int i = 0; i < tokens.len; i++) {
+        if (tokens.v[i] == eos) closes++;
+    }
+    TEST_ASSERT(closes == 2);
+    TEST_ASSERT(tokens.len > 0 && tokens.v[tokens.len - 1] != eos);
+    ds4_tokens_free(&tokens);
 }
 
 /* Qwen3.8 rewind: one token back restores the verify snapshot, anything else
@@ -6917,9 +6956,10 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
     dsml_decode_tracker_init(&tracker);
     tracker.model_syntax = r->model_syntax;
 
+    ds4_session_begin_sampling(session, r->sampling.presence_penalty);
     for (int i = 0; i < r->max_tokens; i++) {
-        int token = ds4_session_sample(session, r->temperature, r->top_k,
-                                       r->top_p, r->min_p, &rng);
+        int token = ds4_session_sample(session, r->sampling.temperature, r->sampling.top_k,
+                                       r->sampling.top_p, r->sampling.min_p, &rng);
         if (ds4_token_is_stop_for_think_mode(engine, token, r->think_mode)) {
             finish = "stop";
             break;
@@ -6930,6 +6970,7 @@ static bool test_generate_chat_turn(ds4_engine *engine, ds4_session *session,
             break;
         }
 
+        ds4_session_note_output(session, token);
         size_t piece_len = 0;
         char *piece = ds4_token_text(engine, token, &piece_len);
         buf_append(&text, piece, piece_len);
@@ -7096,8 +7137,8 @@ static void test_native_chat_generation(void) {
     pthread_cond_init(&j.cv, NULL);
     request_init(&j.req, REQ_CHAT, 8);
     j.req.model_syntax = server_model_syntax_for_engine(engine);
-    j.req.temperature = 0;
-    j.req.temperature_set = true;
+    j.req.sampling.temperature = 0;
+    j.req.sampling.temperature_set = true;
     j.req.think_mode = DS4_THINK_NONE;
     j.req.stream = true;
     j.req.stream_include_usage = true;
@@ -7107,7 +7148,7 @@ static void test_native_chat_generation(void) {
     ds4_chat *chat = ds4_chat_create();
     int message = ds4_chat_add_message(chat, "user", "List the integers from 1 through 100.", NULL, NULL);
     TEST_ASSERT(message == 0);
-    prepare_chat_prompt(&s, &j.req, &chat->messages, chat->schemas.ptr);
+    prepare_chat_prompt(engine, &s, &j.req, &chat->messages, chat->schemas.ptr);
     char err[256] = {0};
     const bool prepared = request_tokenize_multimodal_prompt(engine, &s, &j.req,
         &chat->messages, err, sizeof(err));
@@ -7425,6 +7466,21 @@ static void test_engine_planned_memory(void) {
 #endif
 
 static void test_server_unit_group(void) {
+    ds4_chat *chat = ds4_chat_create();
+    ds4_chat_add_message(chat, "system", "Compare the diagrams.", NULL, NULL);
+    int user = ds4_chat_add_message(chat, "user", "What changed?", NULL, NULL);
+    const uint8_t bytes[] = {1, 2, 3};
+    TEST_ASSERT(ds4_chat_add_image(chat, user, "image/png", bytes, sizeof(bytes)));
+    request r;
+    request_init(&r, REQ_CHAT, 64);
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r.think_mode = DS4_THINK_HIGH;
+    render_request_chat(TEST_QWEN35, &r, &chat->messages, NULL);
+    char *prompt = ds4_chat_render(chat, TEST_QWEN35, r.think_mode, false);
+    TEST_ASSERT(prompt && r.prompt_text && !strcmp(prompt, r.prompt_text));
+    free(prompt);
+    request_free(&r);
+    ds4_chat_free(chat);
     ds4_server_unit_tests_run();
 }
 
@@ -7443,6 +7499,7 @@ static const ds4_test_entry test_entries[] = {
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
+    {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
     {"--long-context", "long-context", "long-context story fact-recall regression", test_long_story_fact_recall},
     {"--native-chat", "native-chat", "native messages and events generate without HTTP or JSON transport", test_native_chat_generation},
