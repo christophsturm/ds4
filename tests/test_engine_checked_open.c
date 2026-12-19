@@ -269,7 +269,90 @@ static void test_mistral5_validation_does_not_terminate_host(void) {
           "incomplete Mistral 5 block returns through the checked-open boundary");
 }
 
+static void shard_string(FILE *f, const char *s) {
+    uint64_t len = strlen(s);
+    fwrite(&len, sizeof(len), 1, f);
+    fwrite(s, 1, len, f);
+}
+
+/* Three tiny GGUFs reach the split loader without needing trained weights. */
+static void write_shard(const char *path, uint16_t index, int total) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f, "create Qwen shard");
+    if (!f) return;
+    const uint32_t header[] = {DS4_GGUF_MAGIC, 3, 1, 0, 4, 0};
+    fwrite(header, sizeof(header), 1, f);
+    shard_string(f, "general.architecture");
+    fwrite(&(uint32_t){GGUF_VALUE_STRING}, 4, 1, f);
+    shard_string(f, "qwen4exp");
+    shard_string(f, "split.count");
+    fwrite(&(uint32_t){GGUF_VALUE_UINT16}, 4, 1, f);
+    fwrite(&(uint16_t){3}, 2, 1, f);
+    shard_string(f, "split.no");
+    fwrite(&(uint32_t){GGUF_VALUE_UINT16}, 4, 1, f);
+    fwrite(&index, 2, 1, f);
+    shard_string(f, "split.tensors.count");
+    fwrite(&(uint32_t){GGUF_VALUE_UINT32}, 4, 1, f);
+    fwrite(&total, 4, 1, f);
+    shard_string(f, index == 2 ? "per_layer_token_embd.weight" : index ? "b" : "a");
+    const uint32_t tensor[] = {2, 128, 0, 1, 0, DS4_TENSOR_BF16, 0, 0};
+    fwrite(tensor, sizeof(tensor), 1, f);
+    CHECK(ftruncate(fileno(f), 1024) == 0, "size Qwen shard");
+    CHECK(fclose(f) == 0, "close Qwen shard");
+}
+
+static void test_checked_split_failures(void) {
+    char dir[] = "/tmp/ds4-shards-XXXXXX", paths[3][128], lock[128];
+    CHECK(mkdtemp(dir), "create shard directory");
+    snprintf(lock, sizeof(lock), "%s/lock", dir);
+    for (int i = 0; i < 3; i++)
+        snprintf(paths[i], sizeof(paths[i]), "%s/test-0000%d-of-00003.gguf", dir, i + 1);
+    for (int bad = 0; bad <= 3; bad++) {
+        for (int i = 0; i < 3; i++)
+            write_shard(paths[i], i, bad == i ? 0 : 3);
+        pid_t child = fork();
+        if (child == 0) {
+            setenv("DS4_LOCK_FILE", lock, 1);
+            ds4_engine_options options = {.model_path = paths[0], .backend = DS4_BACKEND_CPU,
+                                          .ssd_streaming = true, .n_threads = 1};
+            ds4_engine *engine = NULL;
+            char error[256];
+            int before[4], after[4];
+            for (int i = 0; i < 4; i++) before[i] = open("/dev/null", O_RDONLY);
+            for (int i = 0; i < 4; i++) close(before[i]);
+            int result = ds4_engine_open_checked(&engine, &options, error, sizeof(error));
+            if (!result || engine) _exit(2);
+            if (bad < 3 && !strstr(error, "inconsistent Qwen shard headers")) _exit(3);
+            for (int i = 0; i < 4; i++) after[i] = open("/dev/null", O_RDONLY);
+            _exit(before[3] >= 0 && !memcmp(before, after, sizeof(before)) ? 0 : 4);
+        }
+        int status = 0;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child, "wait for shard child");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "checked split rejection clears output and releases shard descriptors");
+    }
+    for (int i = 0; i < 3; i++) unlink(paths[i]);
+    unlink(lock);
+    rmdir(dir);
+}
+
+/* Inject EOF after binding, without loading a multi-gigabyte network. */
+static void test_ngram_short_read(void) {
+    ds4_engine *engine = calloc(1, sizeof(*engine));
+    ds4_tensor table = {.bytes = 256};
+    ds4_engine_options options = {.ngrams_in_ram = true};
+    engine->instance_lock_fd = open("/dev/null", O_RDONLY);
+    engine->model.fd = engine->mtp_model.fd = engine->vision_model.fd = -1;
+    engine->model.ngram_fd = open("/dev/null", O_RDONLY);
+    engine->model.ngram_tensor = &table;
+    CHECK(engine->instance_lock_fd >= 0 && engine->model.ngram_fd >= 0, "open EOF fixture");
+    CHECK(engine_preload_ngrams(&engine, &options) == 1, "reject short n-gram read");
+    CHECK(!engine, "clear failed engine after short n-gram read");
+}
+
 int main(void) {
+    test_ngram_short_read();
+    test_checked_split_failures();
     test_mistral5_validation_does_not_terminate_host();
     test_array_validation_does_not_terminate_host();
     test_invalid_model_does_not_terminate_host();

@@ -3217,6 +3217,8 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
         close(fd);
         ds4_die("Qwen GGUF changed while opening its n-grams");
     }
+    m->ngram_fd = fd;
+    m->ngram_tensor = table;
 #ifdef __APPLE__
     if (fcntl(fd, F_NOCACHE, 1) || fcntl(fd, F_RDAHEAD, 0))
         ds4_die_errno("cannot configure n-gram disk reads", path);
@@ -3229,9 +3231,7 @@ static void model_unmap_qwen_ngrams(ds4_model *m, const char *path) {
     if (munmap((void *)(m->map + table->abs_offset), (size_t)(m->size - table->abs_offset)))
         ds4_die_errno("cannot unmap disk-only n-grams", path);
     m->size = table->abs_offset;
-    m->ngram_fd = fd;
     m->ngram_file_offset = table->abs_offset;
-    m->ngram_tensor = table;
 }
 
 /* Allocate independent host storage so GPU weight caching cannot pull the table
@@ -3329,9 +3329,32 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         plen < slen || strcmp(path + plen - slen, suffix))
         ds4_die("open the first shard of the three-part Qwen BF16 GGUF");
 
-    char *name = strdup(path);
+    /* Keep transient owners outside the setjmp frame's automatic storage.
+     * A checked-open failure also closes m, including the full reservation. */
+    struct shard_load {
+        char *name;
+        int fd[3];
+        ds4_model part;
+    } *load = calloc(1, sizeof(*load));
+    if (!load) ds4_die("out of memory for Qwen shard state");
+    load->fd[0] = m->fd;
+    load->fd[1] = load->fd[2] = -1;
+    ds4_failure_scope *outer = g_ds4_failure_scope;
+    ds4_failure_scope scope = {.previous = outer, .error = outer ? outer->error : NULL,
+                               .error_length = outer ? outer->error_length : 0};
+    g_ds4_failure_scope = &scope;
+    if (setjmp(scope.jump)) {
+        g_ds4_failure_scope = outer;
+        free(load->part.kv);
+        free(load->part.tensors);
+        for (int i = 1; i < 3; i++) if (load->fd[i] >= 0) close(load->fd[i]);
+        free(load->name);
+        free(load);
+        ds4_terminate(1);
+    }
+    char *name = load->name = strdup(path);
     if (!name) ds4_die("out of memory for Qwen shard path");
-    int fd[3] = {m->fd, -1, -1};
+    int *fd = load->fd;
     uint64_t sizes[3] = {m->size}, base[3] = {0};
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) ds4_die("unknown page size");
@@ -3346,6 +3369,7 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
         base[i] = base[i-1] + align_up(sizes[i-1], (uint64_t)page);
     }
     free(name);
+    load->name = NULL;
     if (sizes[2] > SIZE_MAX - base[2]) ds4_die("Qwen model size overflow");
     /* mmap only the last shard header. Its tensor descriptor is checked against
      * the true file length, and its payload is read through the separate fd. */
@@ -3356,36 +3380,40 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     free(m->kv);
     free(m->tensors);
     munmap((void *)m->map, m->size);
+    *m = (ds4_model){.fd = fd[0], .ngram_fd = -1, .map = map, .size = total};
     int expected = 0;
     for (int i = 0; i < 3; i++) {
         uint64_t length = i == 2 ? last_header : sizes[i];
         if (mmap(map + base[i], length, PROT_READ, flags | MAP_FIXED, fd[i], 0) == MAP_FAILED)
             ds4_die_errno("cannot map Qwen shard", path);
-        ds4_model part = {.fd = fd[i], .ngram_fd = -1, .map = map + base[i], .size = length};
+        ds4_model *part = &load->part;
+        *part = (ds4_model) {.fd = fd[i], .ngram_fd = -1, .map = map + base[i], .size = length};
         if (i == 2) {
             /* The last directory contains just one 2-D table. Bound all header
              * reads by the mapped page, while validating payloads against EOF. */
-            part.file_size = sizes[i];
+            part->file_size = sizes[i];
         }
-        model_parse_directory(&part);
+        model_parse_directory(part);
         int nt = 0;
-        if (gguf_split_field(&part, "split.no") != i || gguf_split_field(&part, "split.count") != 3 ||
-            !model_get_token_id(&part, "split.tensors.count", &nt) || nt <= 0 ||
+        if (gguf_split_field(part, "split.no") != i || gguf_split_field(part, "split.count") != 3 ||
+            !model_get_token_id(part, "split.tensors.count", &nt) || nt <= 0 ||
             (i && nt != expected)) ds4_die("inconsistent Qwen shard headers");
         expected = nt;
         if (!i) {
-            *m = part;
+            *m = *part;
+            m->size = total;
+            *part = (ds4_model){0};
             continue;
         }
-        if (m->n_tensors > (uint64_t)expected || part.n_tensors > (uint64_t)expected - m->n_tensors)
+        if (m->n_tensors > (uint64_t)expected || part->n_tensors > (uint64_t)expected - m->n_tensors)
             ds4_die("incorrect number of tensors in Qwen shards");
-        ds4_tensor *all = realloc(m->tensors, (m->n_tensors + part.n_tensors) * sizeof(*all));
+        ds4_tensor *all = realloc(m->tensors, (m->n_tensors + part->n_tensors) * sizeof(*all));
         if (!all) ds4_die("out of memory for Qwen shard directory");
         m->tensors = all;
-        for (uint64_t j = 0; j < part.n_tensors; j++) {
-            ds4_tensor t = part.tensors[j];
+        for (uint64_t j = 0; j < part->n_tensors; j++) {
+            ds4_tensor t = part->tensors[j];
             if (i == 2) {
-                if (part.n_tensors != 1 || !ds4_streq(t.name, "per_layer_token_embd.weight") ||
+                if (part->n_tensors != 1 || !ds4_streq(t.name, "per_layer_token_embd.weight") ||
                     t.type != DS4_TENSOR_BF16 || t.ndim != 2 || t.dim[0] != 128 ||
                     t.dim[1] > UINT32_MAX || !t.dim[1]) ds4_die("invalid Qwen n-gram shard");
                 m->ngram_file_offset = t.abs_offset;
@@ -3393,9 +3421,10 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
             t.abs_offset += base[i];
             all[m->n_tensors++] = t;
         }
-        if (i == 1 && part.max_tensor_bytes > m->max_tensor_bytes) m->max_tensor_bytes = part.max_tensor_bytes;
-        free(part.kv);
-        free(part.tensors);
+        if (i == 1 && part->max_tensor_bytes > m->max_tensor_bytes) m->max_tensor_bytes = part->max_tensor_bytes;
+        free(part->kv);
+        free(part->tensors);
+        *part = (ds4_model){0};
     }
     if (m->n_tensors != (uint64_t)expected) ds4_die("incomplete Qwen shard directory");
     m->ngram_tensor = &m->tensors[m->n_tensors-1];
@@ -3403,7 +3432,8 @@ static void model_open_qwen_split(ds4_model *m, const char *path, int flags) {
     close(fd[0]);
     close(fd[1]);
     m->fd = -1; /* No single backing fd describes this virtual model. */
-    m->size = total;
+    g_ds4_failure_scope = outer;
+    free(load);
     m->file_size = base[2] + sizes[2];
 }
 
@@ -79364,6 +79394,18 @@ static bool ds41_memory_admit(ds4_engine *e, uint64_t graph_bytes, bool fit_cach
 }
 #endif
 
+/* A requested host copy is mandatory for inference, even on a short read. */
+static int engine_preload_ngrams(ds4_engine **out, const ds4_engine_options *opt) {
+    ds4_engine *e = *out;
+    if (opt->ngrams_in_ram && !opt->inspect_only && !model_preload_ngrams(&e->model)) {
+        fprintf(stderr, "ds4: could not preload Qwen n-grams into host RAM\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+    }
+    return 0;
+}
+
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt) {
     return ds4_engine_open_internal(out, opt, NULL);
 }
@@ -79372,8 +79414,9 @@ int ds4_engine_open_checked(ds4_engine **out,
                             const ds4_engine_options *opt,
                             char *err,
                             size_t errlen) {
-    if (!out || !opt) return 1;
+    if (!out) return 1;
     *out = NULL;
+    if (!opt) return 1;
     if (err && errlen != 0) err[0] = '\0';
 
     ds4_failure_scope scope = {
@@ -79525,6 +79568,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         fprintf(stderr, "ds4: routed-expert SSD streaming requires a single GGUF. "
                         "The split BF16 model reads n-grams from disk by default.\n");
         ds4_engine_close(e);
+        *out = NULL;
         return 1;
     }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 &&
@@ -79785,11 +79829,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
                  load_layer_end,
                  load_output,
                  load_output_optional);
-    if (opt->ngrams_in_ram && !opt->inspect_only && !model_preload_ngrams(&e->model)) {
-        fprintf(stderr, "ds4: could not preload Qwen n-grams into host RAM\n");
-        ds4_engine_close(e);
-        return 1;
-    }
+    if (engine_preload_ngrams(out, opt)) return 1;
     if (e->model.ngram_tensor) {
         fprintf(stderr, "ds4: Qwen BF16 n-grams: %.2f GiB, %s\n",
                 (double)e->model.ngram_tensor->bytes / (1024.0 * 1024.0 * 1024.0),
@@ -82049,8 +82089,8 @@ void ds4_engine_close(ds4_engine *e) {
     weights_free(&e->weights);
     vocab_free(&e->vocab);
     ds4_threads_shutdown();
-    if (e->mtp_model.map) model_close(&e->mtp_model);
-    if (e->vision_model.map) model_close(&e->vision_model);
+    model_close(&e->mtp_model);
+    model_close(&e->vision_model);
     model_close(&e->model);
 #ifndef DS4_NO_GPU
 #ifdef DS4_HAS_QWEN4_GPU
