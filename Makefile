@@ -1555,7 +1555,7 @@ test-golden-distribution: tests/test_golden_distribution
 test: ds4_test ds4_agent_test ds4-eval test-golden-distribution q4k-dot-test mxfp4-dot-test test-session-state test-linux-memory test-engram test-web-recovery \
 	tests/test_engine_checked_open \
 	tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
-	$(if $(filter Darwin,$(UNAME_S)),tests/test_metal_memory_snapshot tests/test_metal_quality_streaming tests/test_metal_streaming_lifetime tests/test_session_state_gpu) \
+	$(if $(filter Darwin,$(UNAME_S)),tests/test_metal_memory_snapshot tests/test_metal_quality_streaming tests/test_metal_streaming_lifetime tests/test_session_state_gpu ios-compile-check) \
 	tests/test_deepseek4_vision_image tests/test_image_decode tests/test_prompt_prefix $(SAMPLING_TEST) ds4 ds4-server ds4-bench ds4-agent
 	./ds4-eval --validate-cases
 	./ds4-eval --self-test-extractors
@@ -1576,6 +1576,18 @@ endif
 	./tests/test_sampling
 	./tests/test_deepseek4_vision_image
 	./tests/test_image_decode
+
+# Embedded hosts build the engine and server for iOS, whose SDK lacks some
+# macOS-only headers. Check that every engine source still compiles there;
+# the Metal backend keeps known iOS availability warnings, so only errors count.
+IOS_CHECK_C = ds4.c ds4_distributed.c ds4_engram.c ds4_gpu_args.c ds4_help.c ds4_image.c \
+	ds4_kvstore.c ds4_layer_pack.c ds4_ssd.c ds4_tp.c rax.c ds4_server.c
+IOS_CHECK_CC = xcrun --sdk iphoneos clang --target=arm64-apple-ios15.0 -fsyntax-only
+
+.PHONY: ios-compile-check
+ios-compile-check:
+	for f in $(IOS_CHECK_C); do $(IOS_CHECK_CC) -std=c99 -Wall -Wextra -Werror $$f || exit 1; done
+	$(IOS_CHECK_CC) -fobjc-arc -w ds4_metal.m
 
 dspark-acceptance: ds4
 	DS4_DSPARK_MODEL="$(DS4_DSPARK_MODEL)" \

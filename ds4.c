@@ -38,8 +38,11 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
+#if TARGET_OS_OSX
 #include <libproc.h>
+#endif
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #endif
@@ -44430,6 +44433,7 @@ static bool ds41_should_forecast(ds41_gpu_graph *g) {
     if (getenv("DS4_METAL_DISABLE_STREAMING_EXPERT_READAHEAD") ||
         (policy && !strcmp(policy, "0"))) return false;
     if (policy && !strcmp(policy, "1")) return true;
+#if TARGET_OS_OSX
     struct rusage_info_v4 usage = {0};
     if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&usage)) return false;
     const uint64_t total = usage.ri_diskio_bytesread;
@@ -44439,6 +44443,11 @@ static bool ds41_should_forecast(ds41_gpu_graph *g) {
     g->forecast_last_read = total;
     g->forecast_pos = g->pos;
     return g->forecast_read_avg >= ((g->forecast_enabled ? 64ull : 128ull) << 20);
+#else
+    /* iOS has no public per-process disk read counter; forecast only on request. */
+    (void)g;
+    return false;
+#endif
 }
 #endif
 
