@@ -179,12 +179,34 @@ static void buf_free(buf *b) {
 
 #include "ds4_json.h"
 
-/* Typed tool values carry byte lengths. The shared reader rejects embedded
- * NUL, so the decoded C string length is the value's exact length. */
+/* Typed tool values are byte spans that may contain NUL (ds4_value.h), so
+ * unlike json_string() this keeps an escaped NUL and reports the length. */
 static bool json_string_bytes(const char **p, char **out, size_t *length) {
-    if (!json_string(p, out)) return false;
-    *length = strlen(*out);
+    *out = NULL;
+    json_ws(p);
+    if (**p != '"') return false;
+    (*p)++;
+    json_bytes b = {0};
+    while (**p && **p != '"') {
+        if ((unsigned char)**p < 0x20) goto fail;
+        if (**p != '\\') {
+            json_byte(&b, *(*p)++);
+        } else if (!strncmp(*p, "\\u0000", 6)) {
+            json_byte(&b, 0);
+            *p += 6;
+        } else if (!json_string_escape(p, &b)) {
+            goto fail;
+        }
+    }
+    if (**p != '"') goto fail;
+    (*p)++;
+    *length = b.len;
+    json_byte(&b, 0);
+    *out = b.data;
     return true;
+fail:
+    free(b.data);
+    return false;
 }
 
 static bool json_int(const char **p, int *out) {
@@ -22211,6 +22233,21 @@ static void test_json_string_handles_surrogates(void) {
     free(s);
 }
 
+/* Typed tool values are byte spans: an escaped NUL in a key or string
+ * survives with its exact length, unlike request strings. */
+static void test_native_value_keeps_escaped_nul(void) {
+    const char *p = "{\"k\\u0000ey\":\"line\\n\\u0000\\u732b\"}";
+    ds4_value value = {0};
+    TEST_ASSERT(native_value_parse(&p, &value, 0));
+    TEST_ASSERT(*p == '\0');
+    TEST_ASSERT(value.kind == DS4_VALUE_OBJECT && value.count == 1);
+    const ds4_value *child = value.count == 1 ? &value.children[0] : NULL;
+    TEST_ASSERT(child && child->key_length == 4 && !memcmp(child->key, "k\0ey", 4));
+    TEST_ASSERT(child && child->kind == DS4_VALUE_STRING && child->text_length == 9 &&
+                !memcmp(child->text, "line\n\0\xe7\x8c\xab", 9));
+    native_value_free(&value);
+}
+
 static void test_json_int_handles_non_finite_values(void) {
     const char *p = "NaN";
     int value = -1;
@@ -24150,6 +24187,7 @@ static void test_deepseek41_live_result_order(void) {
 }
 
 static void ds4_server_unit_tests_run(void) {
+    test_native_value_keeps_escaped_nul();
     test_deepseek41_server_stream();
     test_deepseek41_server_tools();
     test_deepseek41_anthropic_results();
