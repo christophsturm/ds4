@@ -168,7 +168,109 @@ static void test_array_validation_does_not_terminate_host(void) {
           "V4.1 validation returns through the checked-open failure boundary");
 }
 
+/* Runs one validation in a child and reports whether it failed through the
+ * checked-open boundary. Exit status 2 means validation accepted the input. */
+static int failure_boundary_status(void (*validate)(void)) {
+    const pid_t child = fork();
+    if (child == 0) {
+        char error[256] = {0};
+        ds4_failure_scope scope = {.error = error, .error_length = sizeof(error)};
+        g_ds4_failure_scope = &scope;
+        const int result = setjmp(scope.jump);
+        if (result == 0) {
+            validate();
+            _exit(2);
+        }
+        g_ds4_failure_scope = NULL;
+        _exit(result == 1 && error[0] != '\0' ? 0 : 3);
+    }
+    int status = 0;
+    if (child <= 0 || waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* GGUF metadata held in memory, laid out as the model cursor reads it. */
+typedef struct {
+    uint8_t bytes[256];
+    uint64_t used;
+    ds4_kv kv[4];
+    uint64_t n_kv;
+} m5_metadata;
+
+static void m5_put_u32(m5_metadata *md, const char *key, uint32_t value) {
+    md->kv[md->n_kv++] = (ds4_kv){
+        .key = {key, strlen(key)}, .type = GGUF_VALUE_UINT32, .value_pos = md->used,
+    };
+    memcpy(md->bytes + md->used, &value, sizeof(value));
+    md->used += sizeof(value);
+}
+
+static void m5_put_string(m5_metadata *md, const char *key, const char *value) {
+    const uint64_t len = strlen(value);
+    md->kv[md->n_kv++] = (ds4_kv){
+        .key = {key, strlen(key)}, .type = GGUF_VALUE_STRING, .value_pos = md->used,
+    };
+    memcpy(md->bytes + md->used, &len, sizeof(len));
+    memcpy(md->bytes + md->used + sizeof(len), value, len);
+    md->used += sizeof(len) + len;
+}
+
+static void m5_validate_config(m5_metadata *md) {
+    const ds4_model model = {.map = md->bytes, .size = md->used, .kv = md->kv, .n_kv = md->n_kv};
+    config_validate_mistral5_model(&model);
+}
+
+static void m5_unsupported_embedding(void) {
+    m5_metadata md = {0};
+    m5_put_u32(&md, "mistral5.embedding_length", DS4_SHAPE_MISTRAL5_NANO.n_embd + 1);
+    m5_validate_config(&md);
+}
+
+static void m5_invalid_pattern_char(void) {
+    m5_metadata md = {0};
+    m5_put_u32(&md, "mistral5.embedding_length", DS4_SHAPE_MISTRAL5_NANO.n_embd);
+    m5_put_string(&md, "mistral5.hybrid_layer_pattern", "MEx");
+    m5_validate_config(&md);
+}
+
+static void m5_pattern_block_count_mismatch(void) {
+    m5_metadata md = {0};
+    m5_put_u32(&md, "mistral5.embedding_length", DS4_SHAPE_MISTRAL5_FLASH.n_embd);
+    m5_put_string(&md, "mistral5.hybrid_layer_pattern", "*E");
+    m5_put_u32(&md, "mistral5.block_count", DS4_SHAPE_MISTRAL5_FLASH.n_layer);
+    m5_validate_config(&md);
+}
+
+static void m5_untyped_matrix(void) {
+    tensor_expect_m5_matrix(NULL, 2, 1, 1, 0);
+}
+
+static void m5_layer_missing_tensors(void) {
+    static ds4_weights weights;
+    g_ds4_shape = DS4_SHAPE_MISTRAL5_NANO;
+    g_ds4_m5.n_blocks = 1;
+    g_ds4_m5.block[0].mixer = 'M';
+    weights_validate_mistral5_layout(&weights, 0, 0, false, false);
+}
+
+/* Mistral 5 metadata, tensor types and block layouts are validated during
+ * checked engine loading. */
+static void test_mistral5_validation_does_not_terminate_host(void) {
+    fprintf(stderr, "RUN: Mistral 5 validation does not terminate host\n");
+    CHECK(failure_boundary_status(m5_unsupported_embedding) == 0,
+          "unsupported Mistral 5 embedding returns through the checked-open boundary");
+    CHECK(failure_boundary_status(m5_invalid_pattern_char) == 0,
+          "invalid Mistral 5 layer pattern returns through the checked-open boundary");
+    CHECK(failure_boundary_status(m5_pattern_block_count_mismatch) == 0,
+          "Mistral 5 pattern/block mismatch returns through the checked-open boundary");
+    CHECK(failure_boundary_status(m5_untyped_matrix) == 0,
+          "missing Mistral 5 matrix returns through the checked-open boundary");
+    CHECK(failure_boundary_status(m5_layer_missing_tensors) == 0,
+          "incomplete Mistral 5 block returns through the checked-open boundary");
+}
+
 int main(void) {
+    test_mistral5_validation_does_not_terminate_host();
     test_array_validation_does_not_terminate_host();
     test_invalid_model_does_not_terminate_host();
     test_failed_open_preserves_existing_lock();

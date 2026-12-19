@@ -6308,7 +6308,7 @@ static void tensor_expect_m5_matrix(const ds4_tensor *t, uint32_t ndim, uint64_t
         fprintf(stderr, "ds4: Mistral 5 tensor %.*s has unsupported type %s\n",
                 t ? (int)t->name.len : 6, t ? t->name.ptr : "(null)",
                 t ? tensor_type_name(t->type) : "none");
-        exit(1);
+        ds4_terminate(1);
     }
     tensor_expect_layout(t, t->type, ndim, d0, d1, d2);
 }
@@ -6383,7 +6383,7 @@ static void weights_validate_mistral5_layout(
         const ds4_layer_weights *l = &w->layer[il];
         if (!weights_mistral5_layer_has_required(l, il)) {
             fprintf(stderr, "ds4: Mistral 5 block %u is missing required tensors\n", il);
-            exit(1);
+            ds4_terminate(1);
         }
         if (ds4_m5_has_mixer(il)) {
             tensor_expect_layout(l->m5_attn_read, DS4_TENSOR_F32, 1, WR, 0, 0);
@@ -7989,7 +7989,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
             g_ds4_shape.n_ff_exp = 256;
     } else {
         fprintf(stderr, "ds4: unsupported mistral5 embedding_length %u\n", n_embd);
-        exit(1);
+        ds4_terminate(1);
     }
 
     memset(&g_ds4_m5, 0, sizeof(g_ds4_m5));
@@ -8019,7 +8019,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
             pos += 1;
         } else {
             fprintf(stderr, "ds4: invalid char '%c' in mistral5.hybrid_layer_pattern\n", ch);
-            exit(1);
+            ds4_terminate(1);
         }
     }
     g_ds4_m5.n_blocks = n_blocks;
@@ -8027,7 +8027,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     config_expect_u32("block_count", required_u32(m, "mistral5.block_count"), DS4_N_LAYER);
     if (n_blocks != DS4_N_LAYER) {
         fprintf(stderr, "ds4: mistral5 pattern produced %u blocks, expected %u\n", n_blocks, DS4_N_LAYER);
-        exit(1);
+        ds4_terminate(1);
     }
     config_expect_u32("feed_forward_length", required_u32(m, "mistral5.feed_forward_length"), DS4_N_FF_DENSE);
     config_expect_u32("attention.head_count", required_u32(m, "mistral5.attention.head_count"), DS4_N_HEAD);
@@ -8094,7 +8094,7 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     if (!model_get_array(m, "tokenizer.ggml.tokens", &tokens) || tokens.len != DS4_N_VOCAB) {
         fprintf(stderr, "ds4: mistral5 vocab size %" PRIu64 " != expected %u\n",
                 tokens.len, DS4_N_VOCAB);
-        exit(1);
+        ds4_terminate(1);
     }
 }
 
